@@ -9,42 +9,6 @@
 #include <map>
 
 
-
-
-struct SendState
-{
-    NumberSequence ack_expected = 0;        // oldest unACKed frame
-    NumberSequence next_frame_to_send = 0;  // next seq to use
-    size_t n_buffered = 0;                 // how many outstanding frames
-
-    // For each outstanding DATA seq: keep a copy for retransmission + its timer id
-    std::map<NumberSequence, Frame> out_buf;
-    std::map<NumberSequence, size_t> timers;
-};
-
-struct ReceiveState
-{
-    NumberSequence frame_expected = 0;  // next in-order seq to deliver upward
-
-    // Buffer received frames in the receiver window
-    std::map<NumberSequence, Frame> in_buf;
-    std::map<NumberSequence, bool> arrived;
-
-    bool nak_sent = false; // avoid repeated NAK storms
-};
-
-// ===== TP2: Selective Repeat state (per peer) =====
-
-static std::mutex g_timeoutMapMutex;
-static std::map<size_t, MACAddress> g_timeoutDestByTimer;
-
-// ===== TP2 shared state (accessible by both threads) =====
-static std::mutex g_stateMutex;
-static std::map<MACAddress, SendState> g_sendStates;
-static std::map<MACAddress, ReceiveState> g_recvStates;
-static std::mutex g_ackTimerMutex;
-static std::map<MACAddress, size_t> g_ackTimers;
-
 LinkLayer::LinkLayer(NetworkDriver* driver, const Configuration& config)
     : m_driver(driver)
     , m_address(config)
@@ -249,8 +213,8 @@ void LinkLayer::ackTimeout(size_t timerID, NumberSequence numberData)
 
     // Find which peer this timer belongs to
     {
-        std::lock_guard<std::mutex> lk(g_ackTimerMutex);
-        for (auto& kv : g_ackTimers)
+        std::lock_guard<std::mutex> lk(m_ackTimerMutex2);
+        for (auto& kv : m_ackTimers)
         {
             if (kv.second == timerID)
             {
@@ -277,11 +241,11 @@ void LinkLayer::transmissionTimeout(size_t timerID, NumberSequence numberData)
     ev.TimerID = timerID;
 
     {
-       std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-        auto it = g_timeoutDestByTimer.find(timerID);
-        if (it != g_timeoutDestByTimer.end()){
+       std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+        auto it = m_timeoutDestByTimer.find(timerID);
+        if (it != m_timeoutDestByTimer.end()){
             ev.Address = it->second;
-            g_timeoutDestByTimer.erase(it);   // termination fix
+            m_timeoutDestByTimer.erase(it);
         }
     }
 
@@ -359,26 +323,15 @@ MACAddress LinkLayer::arp(const Packet& packet) const
 // Fonction qui fait l'envoi des trames et qui gere la fenetre d'envoi
 void LinkLayer::senderCallback()
 {
-    // � faire TP2
-    // Remplacer le code suivant qui ne fait qu'envoyer les trames dans l'ordre re�u sans validation
-    // afin d'ex�cuter le protocole � fen�tre demand� dans l'�nonc�.
-    
-    // Passtrough à remplacer (TP2)
-
-    // TP2 state (per destination)
-
-    // Passtrough à remplacer (TP2) — still sending sequentially for now
-    NumberSequence nextID = 0;
+    std::queue<Packet> localBacklog;
 
     while (m_executeSending)
     {
-        // TP2: process control events (ACK/NAK/timeout), but do nothing yet
         {
             Event ev = getNextSendingEvent();
 
             if (ev.Type == EventType::ACK_RECEIVED){
-                // TODO TP2: will slide the sending window later
-                SendState& ss = g_sendStates[ev.Address];
+                SendState& ss = m_sendStates[ev.Address];
                 NumberSequence ack = (NumberSequence)ev.Number;
 
                 // Slide window: acknowledge frames from ack_expected up to ack (inclusive), circular
@@ -389,8 +342,8 @@ void LinkLayer::senderCallback()
                     auto itT = ss.timers.find(seq);
                     if (itT != ss.timers.end()){
                         m_timers->removeTimer(itT->second);
-                        std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-                        g_timeoutDestByTimer.erase(itT->second);
+                        std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+                        m_timeoutDestByTimer.erase(itT->second);
                         ss.timers.erase(itT);
                     }
 
@@ -406,10 +359,8 @@ void LinkLayer::senderCallback()
                 }
             }
             else if (ev.Type == EventType::NAK_RECEIVED){
-                // TODO TP2: will retransmit requested frame 
-                // Logger(std::cout) << "NAK received from " << ev.Address << " : " << ev.Number << std::endl;
-                Logger(std::cout) << "[TP2] NAK from " << ev.Address << " for seq " << ev.Number << std::endl;
-                SendState& ss = g_sendStates[ev.Address];
+                Logger(std::cout) << "NAK from " << ev.Address << " for seq " << ev.Number << std::endl;
+                SendState& ss = m_sendStates[ev.Address];
                 NumberSequence seq = (NumberSequence)ev.Number;
 
                 auto itF = ss.out_buf.find(seq);
@@ -423,24 +374,22 @@ void LinkLayer::senderCallback()
                     auto itT = ss.timers.find(seq);
                     if (itT != ss.timers.end()){
                         m_timers->removeTimer(itT->second);{
-                            std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-                            g_timeoutDestByTimer.erase(itT->second);
+                            std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+                            m_timeoutDestByTimer.erase(itT->second);
                         }
                     }
 
                     size_t tid = startTimeoutTimer(seq);
                     ss.timers[seq] = tid;{
-                        std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-                        g_timeoutDestByTimer[tid] = itF->second.Destination;
+                        std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+                        m_timeoutDestByTimer[tid] = itF->second.Destination;
                     }
                 }
             }
             else if (ev.Type == EventType::SEND_TIMEOUT){
-                // TODO TP2: will retransmit on timeout later 
-                // Logger(std::cout) << "TIMEOUT for seq " << ev.Number << std::endl;
-                Logger(std::cout) << "[TP2] TIMEOUT to " << ev.Address << " for seq " << ev.Number << std::endl;
+                Logger(std::cout) << "TIMEOUT to " << ev.Address << " for seq " << ev.Number << std::endl;
                 NumberSequence seq = (NumberSequence)ev.Number;
-                SendState& ss = g_sendStates[ev.Address];
+                SendState& ss = m_sendStates[ev.Address];
 
                 auto itF = ss.out_buf.find(seq);
                 if (itF != ss.out_buf.end()){
@@ -452,18 +401,17 @@ void LinkLayer::senderCallback()
                     auto itT = ss.timers.find(seq);
                     if (itT != ss.timers.end()){
                         m_timers->removeTimer(itT->second);{
-                            std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-                            g_timeoutDestByTimer.erase(itT->second);
+                            std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+                            m_timeoutDestByTimer.erase(itT->second);
                         }
                     }
                     size_t tid = startTimeoutTimer(seq);
                     ss.timers[seq] = tid;
-                    std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-                    g_timeoutDestByTimer[tid] = itF->second.Destination;
+                    std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+                    m_timeoutDestByTimer[tid] = itF->second.Destination;
                 }
             }
             else if (ev.Type == EventType::SEND_ACK_REQUEST){
-                // TODO TP2: will send ACK-only frames later (from receiver side)
                  Frame ack;
                     ack.Source = m_address;
                     ack.Destination = ev.Address;
@@ -473,11 +421,8 @@ void LinkLayer::senderCallback()
                     if (!sendFrame(ack)){
                         return;
                     }
-
-                    // We just sent an ACK in its own frame, so no pending ACK timer to stop here.
             }
             else if (ev.Type == EventType::SEND_NAK_REQUEST){
-                // TODO TP2: will send NAK-only frames later (from receiver side)
                 Frame nak;
                 nak.Source = m_address;
                 nak.Destination = ev.Address;
@@ -492,13 +437,6 @@ void LinkLayer::senderCallback()
 
         // Est-ce qu'on doit envoyer des donnees
         if (m_driver->getNetworkLayer().dataReady()){
-            // Peek strategy is not available; so we will:
-            // 1) pop one packet
-            // 2) if window is full for its destination, we immediately push it back into a small local backlog
-            // This prevents losing the packet.
-
-            static std::queue<Packet> localBacklog;
-
             Packet packet;
             if (!localBacklog.empty()){
                 packet = localBacklog.front();
@@ -509,7 +447,7 @@ void LinkLayer::senderCallback()
             }
 
             MACAddress dest = arp(packet);
-            SendState& ss = g_sendStates[dest];
+            SendState& ss = m_sendStates[dest];
             if (ss.n_buffered < (size_t)m_maximumBufferedFrameCount){
                 Frame frame;
                 frame.Destination = dest;
@@ -518,12 +456,15 @@ void LinkLayer::senderCallback()
                 frame.Data = Buffering::pack<Packet>(packet);
                 frame.Size = (uint16_t)frame.Data.size();
 
-                // Piggyback our ACK for frames coming from 'dest'
+                // Piggyback notre ACK pour les trames provenant de 'dest'
                 NumberSequence mod = (m_maximumSequence + 1);
-                ReceiveState& rs = g_recvStates[dest];
-                frame.Ack = (rs.frame_expected + mod - 1) % mod;
+                {
+                    std::lock_guard<std::mutex> lock(m_stateMutex);
+                    ReceiveState& rs = m_recvStates[dest];
+                    frame.Ack = (rs.frame_expected + mod - 1) % mod;
+                }
 
-                // We are piggybacking an ACK now; cancel any pending ACK-only timer for this dest
+                // On piggybacke un ACK; annuler le timer ACK en attente pour cette destination
                 notifyStopAckTimers(dest);
 
                 if (!sendFrame(frame)){
@@ -534,14 +475,14 @@ void LinkLayer::senderCallback()
 
                 size_t tid = startTimeoutTimer(frame.NumberSeq);
                 ss.timers[frame.NumberSeq] = tid;
-                std::lock_guard<std::mutex> lk(g_timeoutMapMutex);
-                g_timeoutDestByTimer[tid] = dest;
+                std::lock_guard<std::mutex> lk(m_timeoutMapMutex);
+                m_timeoutDestByTimer[tid] = dest;
 
                 ss.next_frame_to_send = (ss.next_frame_to_send + 1) % (m_maximumSequence + 1);
                 ss.n_buffered++;
             }
             else{
-                // Window full: keep packet for later
+                // Fenetre pleine: conserver le paquet pour plus tard
                 localBacklog.push(packet);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -552,39 +493,31 @@ void LinkLayer::senderCallback()
 // Fonction qui s'occupe de la reception des trames
 void LinkLayer::receiverCallback()
 {
-    // � faire TP2
-    // Remplacer le code suivant qui ne fait que recevoir les trames dans l'ordre re�u sans validation
-    // afin d'ex�cuter le protocole � fen�tre demand� dans l'�nonc�.
-    
-    // Passtrough � remplacer (TP2)
-
-    // TP2 state (per source)
-
     while (m_executeReceiving)
     {        
-        // Handle receiver-side events (ACK timer + stop requests)
+        // Gerer les evenements cote recepteur (timer ACK et requetes d'arret)
         {
             Event ev = getNextReceivingEvent();
 
             if (ev.Type == EventType::ACK_TIMEOUT)
             {
-                // Send ACK-only now
+                // Envoyer le ACK maintenant
                 sendAck(ev.Address, (NumberSequence)ev.Number);
 
-                // Mark timer as no longer pending
+                // Marquer le timer comme inactif
                 {
-                    std::lock_guard<std::mutex> lk(g_ackTimerMutex);
-                    g_ackTimers[ev.Address] = 0;
+                    std::lock_guard<std::mutex> lk(m_ackTimerMutex2);
+                    m_ackTimers[ev.Address] = 0;
                 }
             }
             else if (ev.Type == EventType::STOP_ACK_TIMER_REQUEST)
             {
-                // Stop the delayed ACK timer for this peer (because we piggybacked)
+                // Arreter le timer ACK differe pour ce pair (piggybacking)
                 size_t tid = 0;
                 {
-                    std::lock_guard<std::mutex> lk(g_ackTimerMutex);
-                    auto it = g_ackTimers.find(ev.Address);
-                    if (it != g_ackTimers.end())
+                    std::lock_guard<std::mutex> lk(m_ackTimerMutex2);
+                    auto it = m_ackTimers.find(ev.Address);
+                    if (it != m_ackTimers.end())
                     {
                         tid = it->second;
                         it->second = 0;
@@ -599,9 +532,8 @@ void LinkLayer::receiverCallback()
         if (m_receivingQueue.canRead<Frame>()){
             Frame frame = m_receivingQueue.pop<Frame>();
 
-            // 1) Control frames: ACK / NAK
+            // 1) Trames de controle: ACK / NAK
             if (frame.Size == (uint16_t)FrameType::ACK){
-                // For now piggyback value is irrelevant (we are not implementing piggybacking yet)
                 notifyACK(frame, 0);
                 continue;
             }
@@ -609,53 +541,60 @@ void LinkLayer::receiverCallback()
                 notifyNAK(frame);
                 continue;
             }
-            // 2) Data frame
-            // Piggyback ACK (Protocol 6)
-            // Even DATA frames may contain an ACK for our sent frames
+            // 2) Trame de donnees
+            // ACK piggyback (Protocole 6)
             notifyACK(frame, 0);
-            ReceiveState& rs = g_recvStates[frame.Source];
 
-            NumberSequence seq = frame.NumberSeq;
-            NumberSequence win = m_maximumBufferedFrameCount;
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                ReceiveState& rs = m_recvStates[frame.Source];
+
+                NumberSequence seq = frame.NumberSeq;
+                NumberSequence win = m_maximumBufferedFrameCount;
+                NumberSequence mod = (m_maximumSequence + 1);
+
+                // Fenetre recepteur: [frame_expected, frame_expected + win)
+                NumberSequence too_far = (rs.frame_expected + win) % mod;
+                // Si seq est dans la fenetre recepteur (circulaire)
+                if (between(seq, rs.frame_expected, too_far)){
+                    // Si pas encore arrivee, la mettre en tampon
+                    if (rs.arrived.find(seq) == rs.arrived.end() || rs.arrived[seq] == false){
+                        rs.arrived[seq] = true;
+                        rs.in_buf[seq] = frame;
+                    }
+
+                    // Si ce n'est pas celle attendue, demander la manquante une fois
+                    if (seq != rs.frame_expected && !rs.nak_sent){
+                        sendNak(frame.Source, rs.frame_expected);
+                        rs.nak_sent = true;
+                    }
+
+                    // Livrer toutes les trames consecutives mises en tampon a partir de frame_expected
+                    while (rs.arrived.find(rs.frame_expected) != rs.arrived.end() && rs.arrived[rs.frame_expected]){
+                        Frame f = rs.in_buf[rs.frame_expected];
+
+                        m_driver->getNetworkLayer().receiveData(Buffering::unpack<Packet>(f.Data));
+
+                        rs.arrived.erase(rs.frame_expected);
+                        rs.in_buf.erase(rs.frame_expected);
+
+                        rs.frame_expected = (rs.frame_expected + 1) % mod;
+                        rs.nak_sent = false;
+                    }
+                }
+                // Hors fenetre ou doublon lointain: ignorer (mais ACK le dernier en ordre)
+            }
+
+            // ACK du dernier trame correctement recu dans l'ordre
             NumberSequence mod = (m_maximumSequence + 1);
-
-            // Receiver window: [frame_expected, frame_expected + win)
-            NumberSequence too_far = (rs.frame_expected + win) % mod;
-            // If seq is within receiver window (circular)
-            if (between(seq, rs.frame_expected, too_far)){
-                // If not already arrived, buffer it
-                if (rs.arrived.find(seq) == rs.arrived.end() || rs.arrived[seq] == false){
-                    rs.arrived[seq] = true;
-                    rs.in_buf[seq] = frame;
-                }
-
-                // If it's not the one we expected, request the missing one once
-                if (seq != rs.frame_expected && !rs.nak_sent){
-                    sendNak(frame.Source, rs.frame_expected);
-                    rs.nak_sent = true;
-                }
-
-                // Deliver all consecutive buffered frames starting at frame_expected
-                while (rs.arrived.find(rs.frame_expected) != rs.arrived.end() && rs.arrived[rs.frame_expected]){
-                    Frame f = rs.in_buf[rs.frame_expected];
-
-                    m_driver->getNetworkLayer().receiveData(Buffering::unpack<Packet>(f.Data));
-
-                    rs.arrived[rs.frame_expected] = false;
-                    rs.in_buf.erase(rs.frame_expected);
-
-                    rs.frame_expected = (rs.frame_expected + 1) % mod;
-                    rs.nak_sent = false;
-                }
+            NumberSequence ackNum;
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                ackNum = (m_recvStates[frame.Source].frame_expected + mod - 1) % mod;
             }
-            else{
-            // Out of window or duplicate far outside: ignore (but still ACK last in-order)
-            }
-            // ACK last correctly received in-order frame
-            NumberSequence ackNum = (rs.frame_expected + mod - 1) % mod;
-            // Start/restart delayed ACK timer for this peer (in case we don't piggyback soon)
-            std::lock_guard<std::mutex> lk(g_ackTimerMutex);
-            g_ackTimers[frame.Source] = startAckTimer(g_ackTimers[frame.Source], ackNum);
+            // Demarrer/redemarrer le timer ACK differe pour ce pair
+            std::lock_guard<std::mutex> lk(m_ackTimerMutex2);
+            m_ackTimers[frame.Source] = startAckTimer(m_ackTimers[frame.Source], ackNum);
         }
     }
 }

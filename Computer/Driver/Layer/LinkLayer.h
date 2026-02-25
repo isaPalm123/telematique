@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <queue>
 #include <mutex>
 #include <thread>
@@ -20,6 +21,23 @@ class NetworkDriver;
 class LinkLayer
 {
 private:
+    struct SendState
+    {
+        NumberSequence ack_expected = 0;
+        NumberSequence next_frame_to_send = 0;
+        size_t n_buffered = 0;
+        std::map<NumberSequence, Frame> out_buf;
+        std::map<NumberSequence, size_t> timers;
+    };
+
+    struct ReceiveState
+    {
+        NumberSequence frame_expected = 0;
+        std::map<NumberSequence, Frame> in_buf;
+        std::map<NumberSequence, bool> arrived;
+        bool nak_sent = false;
+    };
+
     enum class EventType
     {
         INVALID, // Un evenement invalide
@@ -68,6 +86,14 @@ private:
     std::mutex m_mutex;
     std::mutex m_receiveEventMutex;
     std::mutex m_sendEventMutex;
+    std::mutex m_timeoutMapMutex;
+    std::mutex m_ackTimerMutex2;
+    std::mutex m_stateMutex;
+
+    std::map<MACAddress, SendState> m_sendStates;
+    std::map<MACAddress, ReceiveState> m_recvStates;
+    std::map<size_t, MACAddress> m_timeoutDestByTimer;
+    std::map<MACAddress, size_t> m_ackTimers;
 
     std::thread m_senderThread;
     std::thread m_receiverThread;
